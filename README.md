@@ -1,83 +1,81 @@
-# AI Voice Assistant with Twilio and Google Gemini (Python)
+# IT Helpdesk Voice Agent
 
-This project creates a AI voice assistant that uses [Twilio Voice](https://www.twilio.com/en-us/voice) and [ConversationRelay](https://www.twilio.com/en-us/products/conversational-ai/conversationrelay), and the [Google Gemini API](https://ai.google.dev/) to engage in two-way conversations over a phone call.
+Call a Twilio number and an AI agent logs an IT ticket. It collects your name, device and issue, picks a severity, reads it all back, saves the ticket as JSON and texts you a summary.
 
-## Overview
+Built with Twilio `<Gather>` and `<Say>` (speech), Google Gemini (conversation) and FastAPI. Based on [twilio-cr-gemini-python](https://github.com/rishabkumar7/twilio-cr-gemini-python).
 
-This application allows users to call a Twilio number and interact with an AI assistant powered by Google's `gemini-2.5-flash` model. The assistant will respond to user queries in natural, spoken language.
+## Before you start
 
-## Prerequisites
+- Python 3.10+
+- A Twilio account. A free trial works for calls, with the limits below.
+- A [Gemini API key](https://aistudio.google.com/app/apikey). The free tier allowed 15 requests a minute when tested, and a call uses about 6.
+- [ngrok](https://ngrok.com) with a free account
 
-- [Python 3.10+](https://www.python.org/downloads/)
-- A Twilio Account: Sign up for a [free trial here](https://twil.io/try-twilio).
-- A Twilio Number with Voice Capabilities: [Instructions to purchase a number](https://support.twilio.com/hc/en-us/articles/223180928-How-to-Buy-a-Twilio-Phone-Number).
-- A Google AI API Key: Visit [Google AI Studio here](https://aistudio.google.com/) to generate a key for free.
+## Free trial limits
 
-## Installation
+From Twilio's [voice](https://www.twilio.com/docs/usage/trials/try-out-voice) and [SMS](https://www.twilio.com/docs/usage/trials/try-out-sms) trial docs:
 
-1. Clone this repository:
+- Calls work only with phone numbers you have verified, in your own country
+- 10 steps and 10 minutes per call, 75 minutes in total
+- **No custom SMS**, so the summary text fails until you upgrade. The ticket is still saved and the caller still hears the ticket number.
 
-    ``` bash
-    git clone https://github.com/rishabkumar7/twilio-cr-gemini-python
-    cd twilio-cr-gemini-python
-    ```
+After upgrading, buy a number with Voice and SMS and put it in `TWILIO_PHONE_NUMBER`. The code stays the same.
 
-2. Install the required dependencies. It's recommended to use a virtual environment.
+## Setup (Windows PowerShell)
 
-    ``` bash
-    pip install -r requirements.txt
-    ```
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
+```
 
-3. Configure your environment variables by creating a .env file in the root of your project:
+On macOS or Linux, use `.venv/bin/python` instead of `.\.venv\Scripts\python`.
 
-    - You can copy the example: cp .env.example .env (if you have one) or create it manually.
-    - Add your keys to the .env file:
+Copy `.env.example` to `.env`, here or in the parent folder, and fill in the four values.
 
-        ``` bash
-        # .env file
-        GOOGLE_API_KEY="YOUR_GOOGLE_AI_API_KEY_HERE"
-        NGROK_URL="your-ngrok-forwarding-url.ngrok-free.app"
-        ```
+## Run
 
-## Usage
+```powershell
+.\.venv\Scripts\python main.py
+```
 
-1. Start [ngrok](https://ngrok.com/) to expose your local server to the internet on port 8080:
+In a second terminal:
 
-    ``` bash
-    ngrok http 8080
-    ```
+```powershell
+ngrok http 8080
+```
 
-2. Copy the `https://` forwarding URL from your ngrok terminal and update the NGROK_URL in your `.env` file with the domain part (e.g., your-ngrok-forwarding-url.ngrok-free.app).
-3. Run the application:
+The app prints a webhook path like `/twiml/3f9a...` when it starts. Your webhook URL is `https://<your-ngrok-domain>` followed by that path. Keep it private: the last part is a key that stops strangers using your app.
 
-    ``` bash
-    python main.py
-    ```
+- **Free trial:** in the Twilio Console, go to Communications > Voice > Overview > **Try out Voice**. Select **Inbound**, choose your verified phone, pick the **Custom** test scenario, enter the webhook URL and save. Then call the trial number shown.
+- **Upgraded account:** open your number's Voice configuration, set "A call comes in" to **Webhook**, the webhook URL, **HTTP POST**, and save. Then call the number.
 
-4. Configure your Twilio phone number's voice webhook. In the Twilio console, navigate to your number's settings and under "A CALL COMES IN", set the webhook to your ngrok URL with the `/twiml` endpoint (e.g., https://your-ngrok-forwarding-url.ngrok-free.app/twiml).
-5. Call your Twilio number and start talking to your new Gemini-powered voice assistant!
+Tickets are saved to `tickets/HD-xxxxxx.json`.
 
-Try asking: "What time does the Chicago store close on Saturday?" Gemini will
-call the local `get_store_hours` tool and turn its result into a natural spoken
-answer.
+## Test
 
-## How It Works
+```powershell
+.\.venv\Scripts\python test_app.py
+```
 
-1. When a user calls the Twilio number, Twilio makes an HTTP request to the /twiml endpoint.
-2. The application returns TwiML, which instructs Twilio to establish a WebSocket connection to the server at /ws.
-3. Voice input from the user is transcribed by Twilio and sent to the server as JSON messages over the WebSocket.
-4. The server sends the transcribed text to the **Google Gemini API** and gets a response.
-5. When the caller asks about store hours, Gemini calls the Python function in `tools.py` and uses its result to compose the answer.
-6. The AI-generated text response is sent back to Twilio through the WebSocket.
-7. Twilio's built-in Text-to-Speech (TTS) engine converts the text to audio and plays it for the user.
-8. The conversation continues until the call is disconnected.
+This runs offline and makes no Twilio or Gemini requests.
 
-## Project Structure
+## Deploy
 
-- `main.py`: The main application file containing the FastAPI server, WebSocket handler, and **Google Gemini integration**.
+Use any Python host with HTTPS:
 
-- `tools.py`: Local business functions that Gemini can call, including the sample store-hours lookup.
+- Build: `pip install -r requirements.txt`
+- Start: `python main.py` (reads `PORT` if the host sets it)
+- Set the four `.env` values as environment variables
+- Run a single instance, because calls in progress are held in memory
+- Attach a persistent disk for `tickets/`, or tickets are lost on redeploy
 
-- `requirements.txt`: A file listing the Python dependencies.
+Then point the Twilio webhook at `https://<your-host>` followed by the webhook path. The path only changes if your Twilio auth token does.
 
-- `.env`: A file for storing environment variables like your `GOOGLE_API_KEY` and `NGROK_URL`.
+## Troubleshooting
+
+| Problem | Check |
+|---|---|
+| Twilio reports a 403 | The webhook URL must include the full path the app printed |
+| Twilio reports a 404 or 502 | The app and ngrok must both be running, and the ngrok domain must match |
+| Ticket saved but no text | Expected on a trial. Otherwise check the `SMS failed` log line, the number's SMS capability and Twilio's SMS geo permissions |
+| Agent keeps saying it had a problem | The log line `Gemini error`; 429 means the rate limit |

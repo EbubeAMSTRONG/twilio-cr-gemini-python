@@ -172,3 +172,5 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+# Tickets contain caller names and phone numbers
+tickets/

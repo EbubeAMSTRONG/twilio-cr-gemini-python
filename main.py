@@ -1,131 +1,126 @@
+import asyncio
+import hashlib
+import hmac
 import os
-import json
+from urllib.parse import parse_qsl
+
 import uvicorn
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
 from google import genai
 from google.genai import types
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response
-from dotenv import load_dotenv
-from tools import get_store_hours
+from twilio.twiml.voice_response import Gather, VoiceResponse
 
-# Load environment variables from .env file
-load_dotenv()
+from tools import make_save_ticket
 
-# --- Configuration ---
+load_dotenv()  # finds .env in this folder or a parent folder
+
+REQUIRED = ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER", "GEMINI_API_KEY")
+if missing := [key for key in REQUIRED if not os.getenv(key)]:
+    raise ValueError(f"Missing in .env: {', '.join(missing)}")
+
 PORT = int(os.getenv("PORT", "8080"))
-DOMAIN = os.getenv("NGROK_URL") 
-if not DOMAIN:
-    raise ValueError("NGROK_URL environment variable not set.")
-WS_URL = f"wss://{DOMAIN}/ws"
+# Secret part of the webhook URL. Twilio's trial proxies webhooks, so its request signature may not match our URL.
+WEBHOOK_KEY = hmac.new(os.environ["TWILIO_AUTH_TOKEN"].encode(), b"helpdesk-webhook", hashlib.sha256).hexdigest()[:32]
+REPLY_WAIT = 3.5  # seconds; Twilio's trial gives up on a webhook after 5
+VOICE = {"voice": "Polly.Amy-Neural", "language": "en-GB"}
+WELCOME_GREETING = "Hi, you've reached the I T helpdesk. I'll log a ticket for you. What's your name?"
 
-# Updated greeting to reflect the new model
-WELCOME_GREETING = "Hi! I am a voice assistant powered by Twilio and Google Gemini. Ask me anything!"
+SYSTEM_PROMPT = """You are an IT helpdesk triage agent on a phone call. Your replies are spoken aloud.
+The caller has already been greeted and asked for their name.
 
-# System prompt for Gemini
-# Gemini works well with a direct instruction like this.
-SYSTEM_PROMPT = """You are a helpful and friendly voice assistant. This conversation is happening over a phone call, so your responses will be spoken aloud. 
-Please adhere to the following rules:
-1. Provide clear, concise, and direct answers.
-2. Spell out all numbers (e.g., say 'one thousand two hundred' instead of 1200).
-3. Do not use any special characters like asterisks, bullet points, or emojis.
-4. Keep the conversation natural and engaging.
-5. When asked about store hours, use the get_store_hours tool. Never guess store hours."""
+Collect, one question at a time: the caller's name, the affected device, and the issue.
+Ask one follow-up if you need it to judge severity, such as how many people are affected or whether they can still work.
 
-# --- Gemini API Initialization ---
-# Get your Google API key from https://aistudio.google.com/app/apikey
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
-if not GOOGLE_API_KEY:
-    raise ValueError("GOOGLE_API_KEY environment variable not set.")
+Choose the severity yourself:
+- critical: security incident, data loss, or an outage affecting many people
+- high: the caller cannot work at all
+- medium: work is degraded but there is a workaround
+- low: minor problem, question or request
 
-# Initialize the Gemini client with the new SDK
-client = genai.Client(api_key=GOOGLE_API_KEY)
+When you have all three, call save_ticket. It will ask you to read the details back to the caller.
+Once the caller confirms, call save_ticket again to save the ticket.
+Then tell them the ticket number digit by digit and say goodbye. Mention a text only if save_ticket says one is on its way.
+Never say a ticket is saved unless save_ticket says so. If saving fails twice, say no ticket was logged and ask them to call back later.
 
-# Store active chat sessions
-# We will now store Gemini's chat session objects
-sessions = {}
+Keep replies to one or two short sentences. Use plain words only: no markdown, lists, symbols or emojis.
+Never ask for passwords. If asked about anything else, steer back to the IT issue."""
 
-# Create FastAPI app
+client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 app = FastAPI()
 
-def gemini_response(chat_session, user_prompt):
-    """Get a response from the Gemini API."""
-    response = chat_session.send_message(user_prompt)
-    return response.text
+# Calls in progress, by Twilio CallSid.
+# shortcut: held in memory and kept if the caller hangs up early, move to a store with expiry for real traffic
+calls = {}
 
-@app.post("/twiml")
-async def twiml_endpoint():
-    """Endpoint that returns TwiML for Twilio to connect to the WebSocket"""
-    # Note: Twilio ConversationRelay has built-in TTS. We specify a provider and voice.
-    # You can change 'ElevenLabs' to 'Amazon' or 'Google' if you prefer their TTS.
-    xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
-    <Response>
-    <Connect>
-    <ConversationRelay url="{WS_URL}" welcomeGreeting="{WELCOME_GREETING}" ttsProvider="ElevenLabs" voice="FGY2WhTYpPnrIDTdsKH5" />
-    </Connect>
-    </Response>"""
-    
-    return Response(content=xml_response, media_type="text/xml")
 
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    """WebSocket endpoint for real-time communication"""
-    await websocket.accept()
-    call_sid = None
-    
+def create_chat(call: dict):
+    return client.chats.create(
+        model="gemini-3.5-flash-lite",
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            tools=[make_save_ticket(call)],
+        ),
+    )
+
+
+@app.post("/twiml/{key}")
+async def twiml_endpoint(key: str, request: Request):
+    """Handle every step of a call: greet, then answer each thing the caller says."""
+    if not hmac.compare_digest(key.encode(), WEBHOOK_KEY.encode()):
+        return Response(status_code=403)
+    form = dict(parse_qsl((await request.body()).decode()))
+    call_sid = form["CallSid"]
+    url = f"https://{request.headers['host']}{request.url.path}"
+    twiml = VoiceResponse()
+
+    def finish(text: str):
+        calls.pop(call_sid, None)
+        twiml.say(text, **VOICE)
+        twiml.hangup()
+        return Response(str(twiml), media_type="text/xml")
+
+    def listen(text: str):
+        gather = Gather(input="speech", action=url, method="POST", action_on_empty_result=True, speech_timeout="auto", language="en-GB")
+        gather.say(text, **VOICE)
+        twiml.append(gather)
+        return Response(str(twiml), media_type="text/xml")
+
+    call = calls.get(call_sid)
+    if call is None:
+        caller = "To" if form.get("Direction", "").startswith("outbound") else "From"
+        call = calls[call_sid] = {"phone": form.get(caller, "unknown"), "silences": 0, "reply": None, "ticket_id": None}
+        call["chat"] = create_chat(call)
+        print(f"Call started: {call_sid}")
+        return listen(WELCOME_GREETING)
+
+    if call["reply"] is None:
+        speech = form.get("SpeechResult")
+        if not speech:
+            call["silences"] += 1
+            if call["silences"] > 2:
+                return finish("I still can't hear you, so I'll end the call. Goodbye.")
+            return listen("Sorry, I didn't catch that. Could you say it again?")
+        call["reply"] = asyncio.create_task(asyncio.to_thread(call["chat"].send_message, speech))
+
+    done, _ = await asyncio.wait({call["reply"]}, timeout=REPLY_WAIT)
+    if not done:  # Gemini is slow: keep the line alive and come back for the same reply
+        twiml.say("One moment.", **VOICE)
+        twiml.redirect(url, method="POST")
+        return Response(str(twiml), media_type="text/xml")
+
+    task, call["reply"] = call["reply"], None
     try:
-        while True:
-            data = await websocket.receive_text()
-            message = json.loads(data)
-            
-            if message["type"] == "setup":
-                call_sid = message["callSid"]
-                print(f"Setup for call: {call_sid}")
-                # Start a new chat session for this call using the new SDK
-                sessions[call_sid] = client.chats.create(
-                    model="gemini-3.5-flash-lite",
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        tools=[get_store_hours],
-                    ),
-                )
-                
-            elif message["type"] == "prompt":
-                if not call_sid or call_sid not in sessions:
-                    print(f"Error: Received prompt for unknown call_sid {call_sid}")
-                    continue
+        reply = task.result().text
+    except Exception as e:
+        print(f"Gemini error: {e}")
+        reply = None
+    if call["ticket_id"]:
+        return finish(reply or f"Your ticket is saved. The number is {' '.join(call['ticket_id'])}. Goodbye.")
+    return listen(reply or "Sorry, I had a problem there. Could you say that again?")
 
-                user_prompt = message["voicePrompt"]
-                print(f"Processing prompt: {user_prompt}")
-                
-                chat_session = sessions[call_sid]
-                response_text = gemini_response(chat_session, user_prompt)
-                
-                # The chat_session object automatically maintains history.
-                
-                # Send the complete response back to Twilio.
-                # Twilio's ConversationRelay will handle the text-to-speech conversion.
-                await websocket.send_text(
-                    json.dumps({
-                        "type": "text",
-                        "token": response_text,
-                        "last": True  # Indicate this is the full and final message
-                    })
-                )
-                print(f"Sent response: {response_text}")
-                
-            elif message["type"] == "interrupt":
-                print(f"Handling interruption for call {call_sid}.")
-                
-            else:
-                print(f"Unknown message type received: {message['type']}")
-                
-    except WebSocketDisconnect:
-        print(f"WebSocket connection closed for call {call_sid}")
-        if call_sid in sessions:
-            sessions.pop(call_sid)
-            print(f"Cleared session for call {call_sid}")
 
 if __name__ == "__main__":
-    print(f"Starting server on port {PORT}")
-    print(f"WebSocket URL for Twilio: {WS_URL}")
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
+    print(f"Webhook path for Twilio: /twiml/{WEBHOOK_KEY}")
+    uvicorn.run(app, host="0.0.0.0", port=PORT, access_log=False)  # access logs would record the webhook key

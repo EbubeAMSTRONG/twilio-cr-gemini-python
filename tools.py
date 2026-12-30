@@ -1,77 +1,67 @@
-"""Local tools that Gemini can call during a voice conversation."""
+"""Ticket storage and SMS, called by Gemini during a call."""
+import json
+import os
+import secrets
+from datetime import datetime, timezone
+from pathlib import Path
+
+from twilio.rest import Client
+
+# shortcut: one JSON file per ticket on local disk, move to a database when the host's disk is not persistent
+TICKETS_DIR = Path(__file__).parent / "tickets"
+SEVERITIES = ("low", "medium", "high", "critical")
 
 
-STORE_HOURS = {
-    "chicago": {
-        "monday": "nine AM to six PM",
-        "tuesday": "nine AM to six PM",
-        "wednesday": "nine AM to six PM",
-        "thursday": "nine AM to six PM",
-        "friday": "nine AM to six PM",
-        "saturday": "ten AM to four PM",
-        "sunday": "closed",
-    },
-    "new york": {
-        "monday": "eight AM to seven PM",
-        "tuesday": "eight AM to seven PM",
-        "wednesday": "eight AM to seven PM",
-        "thursday": "eight AM to seven PM",
-        "friday": "eight AM to seven PM",
-        "saturday": "nine AM to five PM",
-        "sunday": "ten AM to three PM",
-    },
-    "san francisco": {
-        "monday": "nine AM to five PM",
-        "tuesday": "nine AM to five PM",
-        "wednesday": "nine AM to five PM",
-        "thursday": "nine AM to five PM",
-        "friday": "nine AM to five PM",
-        "saturday": "closed",
-        "sunday": "closed",
-    },
-}
-
-LOCATION_ALIASES = {
-    "nyc": "new york",
-    "new york city": "new york",
-    "sf": "san francisco",
-}
+def send_sms(to: str, body: str) -> None:
+    client = Client(os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"])
+    client.messages.create(to=to, from_=os.environ["TWILIO_PHONE_NUMBER"], body=body)
 
 
-def get_store_hours(location: str, day_of_week: str) -> str:
-    """Get business hours for a store on a particular day.
+def make_save_ticket(call: dict):
+    """Build the save_ticket tool for one call. Sets call["ticket_id"] once saved."""
+    read_back = False
 
-    Args:
-        location: Store city, such as Chicago, New York, or San Francisco.
-        day_of_week: Day whose opening hours the caller wants to know.
+    # severity is a plain str because google-genai fails to call tools with Literal parameters
+    def save_ticket(name: str, device: str, issue: str, severity: str) -> str:
+        """Save the helpdesk ticket and text the caller a summary. The first call only requests a read-back; call again after the caller confirms.
 
-    Returns:
-        A voice-friendly sentence describing the store hours.
-    """
-    print(
-        "Tool called: get_store_hours"
-        f"(location={location}, day_of_week={day_of_week})"
-    )
+        Args:
+            name: Caller's name.
+            device: Affected device or system.
+            issue: One-sentence description of the problem.
+            severity: One of low, medium, high, critical.
+        """
+        nonlocal read_back
+        if call["ticket_id"]:
+            return f"Ticket {call['ticket_id']} was already saved for this call."
+        if severity not in SEVERITIES:
+            return f"Not saved. Severity must be one of: {', '.join(SEVERITIES)}."
+        # The model tends to skip confirmation when only the prompt asks for it
+        if not read_back:
+            read_back = True
+            return "Not saved yet. Read the details and severity back in one sentence, ask if they are right, and wait for the caller's answer."
 
-    normalized_location = location.strip().lower()
-    normalized_location = LOCATION_ALIASES.get(
-        normalized_location, normalized_location
-    )
-    normalized_day = day_of_week.strip().lower()
+        ticket_id = f"HD-{secrets.randbelow(10**6):06}"
+        ticket = {
+            "id": ticket_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "phone": call["phone"],
+            "name": name,
+            "device": device,
+            "issue": issue,
+            "severity": severity,
+        }
+        TICKETS_DIR.mkdir(exist_ok=True)
+        with open(TICKETS_DIR / f"{ticket_id}.json", "x", encoding="utf-8") as f:
+            json.dump(ticket, f, indent=2, ensure_ascii=False)
+        call["ticket_id"] = ticket_id
+        print(f"Saved ticket {ticket_id} ({severity})")
 
-    if normalized_location not in STORE_HOURS:
-        available_locations = ", ".join(
-            city.title() for city in STORE_HOURS
-        )
-        return (
-            f"I could not find a store in {location}. "
-            f"Available locations are {available_locations}."
-        )
+        try:
+            send_sms(call["phone"], f"IT Helpdesk ticket {ticket_id}\nName: {name}\nDevice: {device}\nIssue: {issue}\nSeverity: {severity}")
+        except Exception as e:  # the ticket is already saved, so a failed text must not end the call
+            print(f"SMS failed for {ticket_id}: {e}")
+            return f"Ticket {ticket_id} saved, but the text message could not be sent."
+        return f"Ticket {ticket_id} saved and a text summary is on its way."
 
-    if normalized_day not in STORE_HOURS[normalized_location]:
-        return f"I could not recognize the day {day_of_week}."
-
-    hours = STORE_HOURS[normalized_location][normalized_day]
-    store_name = normalized_location.title()
-    day_name = normalized_day.title()
-    return f"The {store_name} store is {hours} on {day_name}."
+    return save_ticket
